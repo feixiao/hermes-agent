@@ -196,6 +196,8 @@ python scripts/check
 - 🧭 **[源码学习与阅读规划指南 (docs/harness/source-code-reading-roadmap.md)](docs/harness/source-code-reading-roadmap.md)**（**按图索骥读透 300+ 文件**）：
   - 严格对齐 `harness-developer-notes.md`，提供“由内向外 + 15% 主干代码法”的 **Stage 0 $\rightarrow$ Stage 5** 渐进式精读路线（支持 **3 天速通** / **14 天深度精读**双模式）。
   - 给出每一阶段的必读主干文件、精准符号与断点位置、首次阅读跳过清单、窄范围契约测试命令、通关自测题与 4 个动手实战微实验。
+- 🧩 **[Harness 核心设计总结 (docs/harness/harness-design-summary.md)](docs/harness/harness-design-summary.md)**（**一页式工程痛点与架构解法速览**）：
+  - 按编排内核、前缀缓存与上下文治理、四层温度记忆、双轨工具/PTC/子智能体隔离、并发权威与安全容灾五大维度，提炼核心设计、实现红线与五条反直觉工程决策。
 - 📋 **[仓库工作指南 (AGENTS.md)](AGENTS.md)**：
   - 完整的系统架构图、数据流图、开发规范与测试契约。
 ---
