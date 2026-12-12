@@ -1,12 +1,9 @@
-"""回合循环中的单轮工具调用执行切片（Step 6: Tool Round）。
-
-核心职责与不变式：
-1. 工具调用校验、截断修复与去重（``validate_tool_calls`` / ``deduplicate``）
-2. **Persist-Before-Execute 契约**：在执行任何带副作用的工具前，必须先把包含 ``tool_calls``
-   的 assistant 消息原子持久化到 SessionDB（若发生系统断电或破坏性工具重启，恢复时可查已执行块）
-3. 工具并发执行（``ThreadPoolExecutor``）与结果严格按原始 ``tool_call_id`` 顺序回写
-4. 护栏拦截与持久化失败熔断（Fail-Closed 终止当前回合）
-5. 工具结果返回后的增量微压缩检查（``compress_after_tool_results``）"""
+"""One tool-calling round of the conversation turn loop: validate/cap/dedupe the model's
+tool calls, persist the tool-call turn BEFORE any side effect, execute the tools, honour
+guardrail halts / persistence failures, then compress after tool results. Nothing here
+imports ``agent.conversation_loop`` at module level (cycle) — loop-internal helpers resolve
+lazily.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +13,8 @@ import logging
 from typing import Any, Dict, Optional, Tuple
 
 from agent.message_metadata import append_message
-from agent.message_sanitization import coalesce_tool_call_id, normalize_provider_tool_call_ids
+from agent.message_sanitization import normalize_provider_tool_call_ids
+from session_rules.turns import coalesce_tool_call_id
 from agent.turn_preflight import compress_after_tool_results
 from agent.turn_tool_validation import validate_tool_calls
 
@@ -31,12 +29,11 @@ _LINE_IS_REPLY_TOOLS = _HOUSEKEEPING_TOOLS | {"setup_beat"}
 
 @dataclass
 class ToolRoundVerdict:
-    """工具轮次执行裁决对象。
+    """``action``: ``"continue"`` (tools ran, next API call), ``"break"`` (turn ends:
+    persistence failure, guardrail halt, post-tool compression end) or ``"return"``
+    (``result`` is the turn's result dict). The other fields are the loop locals the round
+    rebinds."""
 
-    ``action`` 取值：
-    - ``"continue"``: 工具成功执行并写入结果，驱动下一轮 API 调用
-    - ``"break"``: 中断回合循环（持久化失败、安全护栏阻断、后置压缩终结等）
-    - ``"return"``: 直接结束回合并返回最终结果 dict（由 ``result`` 携带）"""
     action: str
     messages: Any
     conversation_history: Any
@@ -57,13 +54,10 @@ def run_tool_round(
     max_compression_attempts: Any, final_response: Any, failed: Any, _turn_exit_reason: Any,
     truncated_tool_call_retries: Any, current_turn_user_idx: Any,
 ) -> ToolRoundVerdict:
-    """按模型最初返回的精确顺序执行一轮工具调用。
-
-    【核心不变式】：
-    - **Persist-Before-Execute**：执行工具前先将 assistant tool_calls 刷入 SQLite，
-      若持久化失败则绝不凭内存状态裸执行工具，直接 Fail-Closed 中断回合。
-    - **顺序回写**：即使多个无依赖工具并发执行，其写回 messages 的 tool 结果也必须
-      与原始 tool_calls 序列严格一一对应。"""
+    """Execute one tool round in the exact original order. Persist-before-execute is a
+    durability invariant: resume must see the executed block if a destructive tool restarts
+    Hermes; a failed canonical append ends the turn rather than running tools from
+    process-only state."""
     from agent.conversation_loop import _invalid_tool_name_error_content
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ToolRoundVerdict:
@@ -96,17 +90,25 @@ def run_tool_round(
 
     # Normalize only this unpersisted turn. Each local bridge entry must pass
     # through the same scope, approvals, state and scheduling as a singleton.
-    from agent.tool_call_batches import expand_local_tool_batches
-    assistant_message.tool_calls = expand_local_tool_batches(
-        assistant_message.tool_calls, provider_data=getattr(assistant_message, "provider_data", None))
+    from agent.tool_call_batches import expand_local_tool_batches, prune_native_tool_blocks
+    provider_data = getattr(assistant_message, "provider_data", None)
+    assistant_message.tool_calls = expand_local_tool_batches(assistant_message.tool_calls, provider_data=provider_data)
 
-    # Post-call guardrails.
-    assistant_message.tool_calls = agent._deduplicate_tool_calls(
-        agent._cap_delegate_task_calls(assistant_message.tool_calls)
-    )
+    # Post-call guardrails. A dropped call gets no result, so it must leave the native
+    # replay sidecars too (before id normalization, while their ids still match).
+    emitted = assistant_message.tool_calls
+    assistant_message.tool_calls = agent._deduplicate_tool_calls(agent._cap_delegate_task_calls(emitted))
+    if provider_data and len(assistant_message.tool_calls) < len(emitted):
+        prune_native_tool_blocks(provider_data, emitted, assistant_message.tool_calls)
     # Filtering can turn a mixed batch into an all-provider one; re-check the final batch
     # before it is staged (idempotent for already-normalized ids).
     normalize_provider_tool_call_ids(assistant_message.tool_calls)
+    taken = {
+        coalesce_tool_call_id(tc)
+        for msg in messages if msg.get("role") == "assistant"
+        for tc in msg.get("tool_calls") or ()
+    }
+    agent._uniquify_tool_call_ids(assistant_message.tool_calls, taken=taken)
 
     # Mixed batch: the assistant message keeps EVERY emitted call (each tool_call needs a
     # matching result) while only valid ones dispatch.
@@ -134,12 +136,13 @@ def run_tool_round(
             tc for tc in assistant_message.tool_calls if tc.function.name in agent.valid_tool_names
         ]
 
-    # ── 核心不变式：Persist-Before-Execute（先落盘持久化 tool_calls 再执行任何工具副作用）──
+    # Persist the tool-call turn before any tool side effects so resume sees the executed
+    # block if a destructive tool restarts Hermes.
     try:
         _tool_turn_persisted = agent._flush_messages_to_session_db(messages, conversation_history)
     except Exception as exc:
         _tool_turn_persisted = False
-        from hermes_state import classify_persistence_error
+        from storage_errors import classify_persistence_error
         agent._last_persistence_error_cause = classify_persistence_error(exc)
         logger.warning(
             "Incremental tool-call persistence failed before execution "
@@ -174,7 +177,6 @@ def run_tool_round(
     from agent.prepared_compaction import maybe_prepare
     maybe_prepare(agent, messages, origin="tool-batch")
 
-    # ── 核心分派：执行工具调用（注册表并发或内联拦截），按原始顺序收集结果回写 messages ──
     agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
@@ -209,7 +211,8 @@ def run_tool_round(
     # Defer the paragraph break: _fire_stream_delta() prepends one "\n\n" when real
     # text arrives, so tool iterations don't stack blank lines.
     agent._stream_needs_break = True
-    # ── PTC 编程式工具调用退款：若唯一工具是 execute_code 则退还迭代预算 ──
+    # Refund the iteration when the ONLY tool was execute_code (programmatic tool
+    # calling) — cheap RPC-style calls shouldn't eat the budget.
     if {tc.function.name for tc in assistant_message.tool_calls} == {"execute_code"}:
         agent.iteration_budget.refund()
 

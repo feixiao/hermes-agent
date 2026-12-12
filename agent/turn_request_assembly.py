@@ -1,12 +1,10 @@
-"""回合循环中的每轮 API 请求装配切片（Step 3: Request Assembly）。
-
-核心职责与不变式：
-1. **出站副本与不可变原始记录**：从内存 transcript 派生出装配专用的 ``api_messages`` 与 ``tools_for_api``
-   （携带发送期临时修饰），严禁直接原地污染规范的 ``messages`` 列表；
-2. **前缀缓存（Prefix Cache）字节级保全**：仅在空白字符规范化、孤儿 ToolCall 清洗、纯思维链过滤、
-   User 消息合并与非法代理对（surrogates）剥离之后，最后一步计算提示词缓存断点；
-3. 上下文引擎动态筛选挂钩（Per-turn context selection hook）与 MoA 上下文聚合；
-4. 准确度量装配后的请求上下文压力（Request Pressure Tokens）以便后续安全裁决。
+"""Per-iteration API request assembly for the conversation turn loop: build ``api_messages``
+from the transcript, append MoA context, inject prefills, run the context-engine selection
+hook and the send-time sanitizers, canonicalize for bit-perfect cache prefixes, build the
+request-local prompt-cache plan LAST (after every transcript mutation), prepare the
+persistent-MoA request, then measure request pressure. Nothing here imports
+``agent.conversation_loop`` at module level (cycle) — loop-internal helpers resolve lazily
+so ``patch("agent.conversation_loop.X")`` sites keep intercepting.
 """
 
 from __future__ import annotations
@@ -26,10 +24,9 @@ logger = logging.getLogger("agent.conversation_loop")
 
 @dataclass
 class AssembledRequest:
-    """API 请求装配产物数据类。
-
-    ``api_messages`` 与 ``tools_for_api`` 为装饰后的出站请求副本，
-    底层的规范 ``messages`` 和 ``agent.tools`` 保持纯净不变。"""
+    """Always ``action == "fallthrough"``; the fields are the iteration locals the assembly
+    produces (``api_messages``/``tools_for_api`` are the decorated request copies — the
+    canonical ``messages``/``agent.tools`` stay undecorated)."""
 
     action: str
     api_messages: Any
@@ -45,7 +42,7 @@ def _append_moa_context(agent: Any, api_messages: Any, moa_config: Any, original
     """Run the MoA reference models and append their aggregated context to the last user
     message (as a trailing text part on multimodal turns). Fail-open."""
     try:
-        from agent.message_content import flatten_message_text as _flatten_mt
+        from session_rules.turns import flatten_message_text as _flatten_mt
         from agent.moa_loop import _preset_temperature, aggregate_moa_context
 
         _moa_context = aggregate_moa_context(
@@ -107,15 +104,40 @@ def _prepare_moa_request(agent: Any, api_messages: Any, pending_moa_prepared_req
     return prepared, api_messages, pending_moa_prepared_request
 
 
+
+def plan_request_cache(agent: Any, api_messages: Any, tools: Any) -> Any:
+    """The request-local cache sections (``PromptCachePlan``) for *agent*'s destination."""
+    from agent.prompt_caching import envelope_tool_part_cache_markers_supported
+
+    static_system_prefix = getattr(agent, "_cached_system_prompt_static", None)
+    return build_prompt_cache_plan(
+        api_messages,
+        tools,
+        # Clamp per-destination: a configured 1h regresses to 5m on
+        # Qwen/Alibaba routes, whose context cache is 5m-only.
+        cache_ttl=effective_cache_ttl(
+            agent._cache_ttl, provider=agent.provider, model=agent.model,
+            base_url=getattr(agent, "base_url", "") or "", auto=getattr(agent, "_cache_ttl_auto", False),
+        ),
+        native_anthropic=agent._use_native_cache_layout,
+        static_system_prefix=static_system_prefix if isinstance(static_system_prefix, str) else None,
+        session_system_prompt=agent._cached_system_prompt,
+        direct_native_tool_cache=agent._direct_native_anthropic_tool_cache_capability(),
+        # LiteLLM-style envelope routes forward part-level markers into
+        # tool_result.content[] → non-retryable 400.
+        tool_part_markers=envelope_tool_part_cache_markers_supported(
+            getattr(agent, "provider", ""), getattr(agent, "base_url", "")
+        ),
+    )
+
 def assemble_api_request(
     agent: Any, *, messages: Any, current_turn_user_idx: Any, _ext_prefetch_cache: Any,
     _plugin_user_context: Any, moa_config: Any, active_system_prompt: Any,
     original_user_message: Any, pending_moa_prepared_request: Any, request_logger: Any,
 ) -> AssembledRequest:
-    """装配单轮 API 调用载荷。
-
-    【核心不变式】：装配顺序具有强约束性！前缀缓存断点（Cache Breakpoints）必须在
-    所有文本清洗与清洗钩子执行完毕后最后计算，确保跨回合相同前缀字节绝对一致。"""
+    """Assemble the request in the original order. ORDER IS LOAD-BEARING: cache breakpoints
+    are injected only after whitespace normalization, the orphan sweep, thinking-only drop /
+    user merge and surrogate stripping, so the same row's bytes never vary across turns."""
     from agent.conversation_loop import (
         _CODEX_INCOMPLETE_NUDGE, _apply_context_engine_selection, _canonicalize_api_tool_calls,
         _clone_message_for_send, _midturn_request_pressure_tokens, _pressure_with_real_floor,
@@ -213,29 +235,7 @@ def assemble_api_request(
     # blocks the whitespace pass skips, so the same row's bytes vary across turns.
     tools_for_api = agent.tools
     if agent._use_prompt_caching and agent.provider != "moa":
-        from agent.prompt_caching import envelope_tool_part_cache_markers_supported
-
-        _static_system_prefix = getattr(agent, "_cached_system_prompt_static", None)
-        _initial_cache_plan = build_prompt_cache_plan(
-            api_messages,
-            tools_for_api,
-            # Clamp per-destination: a configured 1h regresses to 5m on
-            # Qwen/Alibaba routes, whose context cache is 5m-only.
-            cache_ttl=effective_cache_ttl(
-                agent._cache_ttl, provider=agent.provider, model=agent.model, base_url=getattr(agent, "base_url", "") or ""
-            ),
-            native_anthropic=agent._use_native_cache_layout,
-            static_system_prefix=(
-                _static_system_prefix if isinstance(_static_system_prefix, str) else None
-            ),
-            session_system_prompt=agent._cached_system_prompt,
-            direct_native_tool_cache=agent._direct_native_anthropic_tool_cache_capability(),
-            # LiteLLM-style envelope routes forward part-level markers into
-            # tool_result.content[] → non-retryable 400.
-            tool_part_markers=envelope_tool_part_cache_markers_supported(
-                getattr(agent, "provider", ""), getattr(agent, "base_url", "")
-            ),
-        )
+        _initial_cache_plan = plan_request_cache(agent, api_messages, tools_for_api)
         api_messages = _initial_cache_plan.messages
         tools_for_api = _initial_cache_plan.tools
 

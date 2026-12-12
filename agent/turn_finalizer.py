@@ -1,12 +1,8 @@
-"""回合后置收尾中枢（Step 8 & 9: Finalization & Post-Turn Hooks）。
+"""Post-loop turn finalization for ``run_conversation``.
 
-核心职责与不变式：
-1. **Discard-on-Interrupt 契约**：用户打断时清理未闭合的工具调用序列，闭合会话尾部，
-   严格维护 ``user -> assistant -> user -> assistant`` 严格交替，防后续请求报 HTTP 400。
-2. **尾部形状规整**（``_close_transcript_tail``）：确保“对外交付了 final_response ⇒ 历史记录中必有 assistant 消息”。
-3. **安全持久化**（``persist_session``）：将清洗后的规整消息原子增量写入 SQLite SessionDB。
-4. **防护清理**（``_guarded_cleanup``）：轨迹保存、任务资源释放、持久化与记忆镜像各自独立隔离，任一失败不影响其他步骤。
-5. **记忆与技能触发**（``_mirror_turn_to_memory``）：异步触发长期记忆提取与 Curator 自学习整合。"""
+Budget summary, trajectory save, persist, diagnostics, response transforms, result
+assembly, steer drain, memory/skill review. Synchronous, single return. ``logger`` is
+imported lazily from ``agent.conversation_loop`` (no cycle, same logger name)."""
 
 from __future__ import annotations
 
@@ -21,7 +17,7 @@ from agent.delegation_context import is_dispatcher_owned_worker_context
 from agent.interrupt_control import interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
-from agent.message_content import flatten_message_text
+from session_rules.turns import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
 from agent.review_signals import build_review_signals, skill_review_due
@@ -243,11 +239,9 @@ def _recover_final_from_stream(agent, final_response, interrupted, failed) -> tu
 
 
 def _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream) -> None:
-    """规整持久化前的对话历史尾部（闭合工具序列、强制角色交替、防止出现孤儿 tool 消息）。
-
-    【Discard-on-Interrupt 与尾部收敛】：
-    - 若回合被用户打断（interrupted）：合成关闭占位符，闭合未完成的工具序列，防止下游模型报 HTTP 400。
-    - 若正常结束（final_response 存在）：确保 messages 尾部必须以 assistant 结尾，防止落盘时漏记回答。"""
+    """Shape the transcript tail before the durable snapshot (scaffolding already dropped
+    and ``final_response`` already stream-recovered by the caller)."""
+    # An interrupt can leave a tool result as the tail; close the sequence so strict
     # providers don't see ``tool → user`` (placeholder: final_response is usually empty).
     if interrupted:
         from agent.message_sanitization import close_interrupted_tool_sequence
@@ -326,6 +320,8 @@ def _micro_compact_after_turn(agent, messages, final_response, logger, task_id) 
             and not getattr(agent, "_persist_disabled", False)
         ):
             _before = len(messages)
+            if callable(_adopt := getattr(_compressor, "adopt_main_credential", None)):
+                _adopt(agent)  # this turn may have rotated the agent's key; never summarize on the old copy
             # A rotating compaction earlier in this turn may have moved the agent to a child session.
             _compacted = _compressor._micro_compact(
                 messages, turn_session_id=getattr(agent, "_inflight_turn_session_id", None),
@@ -449,9 +445,13 @@ def _explain_abnormal_exit(agent, final_response, _turn_exit_reason, preserved_v
             and _stripped[-1:] not in _SENTENCE_END
         )
         if _is_empty_terminal or _is_partial_fragment or str(_turn_exit_reason) == "partial_stream_recovery":
+            from agent.agent_init_session import agent_interface
+            from persistence_assembly import store_location
+            _store = agent_interface(agent)
             _explanation = agent._format_turn_completion_explanation(
                 _turn_exit_reason, getattr(agent, "_last_persistence_error_cause", None),
-                db_path=getattr(getattr(agent, "_session_db", None), "db_path", None),
+                db_path=(store_location(_store.scope) if _store is not None
+                         else getattr(getattr(agent, "_session_db", None), "db_path", None)),
                 model=str(getattr(agent, "model", "") or ""),
             )
             if _explanation:
@@ -654,7 +654,7 @@ def finalize_turn(
     _turn_exit_reason, _pending_verification_response=None,
     _pending_verification_response_previewed=False,
 ):
-    """执行回合退出后的全局收尾管线，组装并返回最终标准化 result 字典。"""
+    """Run the post-loop finalization and return the turn ``result`` dict."""
     from agent.conversation_loop import logger
     from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON
 

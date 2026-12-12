@@ -1,10 +1,9 @@
-"""代码执行沙箱宿主端 RPC 服务端（Host-side RPC Servers for execute_code）。
+"""Host-side RPC servers for execute_code sandboxes.
 
-双通道传输与安全准入管线：
-本地与远程两种传输共享同一套请求安全管线（Token 鉴权 → 工具白名单校验 → 调用预算配额 → 静默分派 → 日志审计）：
-1. **``_rpc_server_loop``**：监听本地 Unix Domain Socket（UDS）或 TCP 套接字；
-2. **``_rpc_poll_loop``**：通过 ``env.execute()`` 在远端文件系统轮询请求文件；
-3. **终端危险参数硬屏蔽**：禁止沙箱脚本传递 ``background``, ``pty``, ``persist_on_release`` 等控制参数。
+Two transports share one request pipeline (token check → allow-list → call
+budget → dispatch under output silence → log): ``_rpc_server_loop`` serves the
+local UDS/TCP socket, ``_rpc_poll_loop`` polls a remote filesystem for request
+files via ``env.execute()``.
 """
 
 import base64
@@ -16,7 +15,10 @@ import socket
 import threading
 import time
 
+from agent.session_worktrees import note_nested_tool_call
 from agent.thread_scoped_output import thread_scoped_silence
+from tools import calls as tool_calls
+from tools.file_tools_read_tracking import programmatic_file_read
 from tools.registry import tool_error
 
 # Logger name kept as the origin module's so existing log expectations hold.
@@ -26,14 +28,18 @@ logger = logging.getLogger("tools.code_execution_tool")
 _TERMINAL_BLOCKED_PARAMS = {"background", "pty", "notify", "notify_on_complete", "watch_patterns", "heartbeat", "persist_on_release"}
 
 
-def _default_dispatch(task_id, session_id=None, turn_id=None, conversation_id=None):
-    from model_tools import handle_function_call
-    from tools.file_tools_read_tracking import programmatic_file_read
+def dispatch_sandbox_call(tool_name: str, tool_args: dict, task_id: str, **identity) -> str:
+    """Run one tool call a sandbox script made, then record it like the same call made directly."""
+    with programmatic_file_read():
+        result = tool_calls.handle_function_call(tool_name, tool_args, task_id=task_id, **identity)
+    note_nested_tool_call(tool_name, tool_args, task_id, result)
+    return result
 
+
+def _default_dispatch(task_id, session_id=None, turn_id=None, conversation_id=None):
     def dispatch(tool_name, tool_args):
-        with programmatic_file_read():
-            return handle_function_call(tool_name, tool_args, task_id=task_id, session_id=session_id,
-                                        turn_id=turn_id, conversation_id=conversation_id)
+        return dispatch_sandbox_call(tool_name, tool_args, task_id, session_id=session_id,
+                                     turn_id=turn_id, conversation_id=conversation_id)
     return dispatch
 
 

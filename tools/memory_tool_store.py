@@ -1,19 +1,8 @@
-"""有界文件存储记忆核心（MemoryStore — MEMORY.md / USER.md）。
+"""MemoryStore — bounded, file-backed curated memory (MEMORY.md / USER.md).
+Entries are joined by ``ENTRY_DELIMITER``; budgets are in chars (model-independent).
+Module state that tests monkeypatch (``get_memory_dir``, ``fcntl``/``msvcrt``) stays
+in ``tools.memory_tool`` and is read lazily."""
 
-设计哲学与字符预算硬约束：
-放弃膨胀易失真的复杂向量数据库，采用轻量化、有界字符预算的 Markdown 文件存储。
-条目之间以特殊符号 ``ENTRY_DELIMITER``（`§`）隔离锚定。
-
-【核心不变式】：
-1. **字符预算硬限（Character Limit Hard Cap）**：
-   - `memory_char_limit`: 默认 2200 字符；
-   - `user_char_limit`: 默认 1375 字符；
-   超出预算必须由模型主动提炼合并（Consolidate），拒绝无限膨胀；
-2. **跨平台文件锁（File Locking）**：Unix 使用 `fcntl`，Windows 使用 `msvcrt`，保证多进程并发读写无冲突；
-3. **单回合重试熔断防死循环**：单回合内允许最多 3 次合并失败重试（`_MAX_CONSOLIDATION_FAILURES_PER_TURN = 3`），
-   超限后直接返回终态终止继续调用，保证必须回复用户，绝不挂死在循环中。
-"""
-import itertools
 import logging
 import os
 import re
@@ -24,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from utils import atomic_write_text
-from tools.threat_patterns import first_threat_message as _first_threat_message
+from approval.threat_patterns import first_threat_message as _first_threat_message
 
 logger = logging.getLogger("tools.memory_tool")
 
@@ -185,10 +174,10 @@ def _stale_entry_message(entry: str) -> str:
 
 
 class MemoryStore:
-    """有界记忆文件存储核心类（每个 AIAgent 独享一个实例）。
+    """Bounded curated memory with file persistence; one instance per AIAgent.
+    ``_system_prompt_snapshot`` is frozen at load time (prefix-cache stable);
+    ``memory_entries`` / ``user_entries`` are live state persisted to disk."""
 
-    ``_system_prompt_snapshot`` 在会话加载时冻结；
-    ``memory_entries`` / ``user_entries`` 为当前内存活跃状态并持久化到磁盘。"""
     # Failed consolidation attempts (overflow / zero-match) allowed per turn before
     # a TERMINAL "save skipped" result, so a fragile replace/add can't loop the turn
     # to budget exhaustion and suppress the user's reply.
@@ -231,10 +220,12 @@ class MemoryStore:
             "The fact can be saved in a later turn.")}
 
     def load_from_disk(self):
-        """从磁盘加载 MEMORY.md / USER.md 并捕获冻结的系统提示词快照。
-        命中的威胁模式将在快照中被替换为 ``[BLOCKED: …]`` 占位符，磁盘保留原样便于审计。"""
-        from tools.threat_patterns import scan_for_threats
-        from tools.hosted_tool_policy import host_feature_enabled
+        """Load MEMORY.md / USER.md and capture the frozen system-prompt snapshot.
+        Threat hits are replaced by a ``[BLOCKED: …]`` placeholder in the SNAPSHOT only;
+        live lists keep the raw text so the user can see and remove poisoned entries
+        (dropping them silently would hide the attack)."""
+        from approval.threat_patterns import scan_for_threats
+        from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return  # hosted: this profile's MEMORY.md/USER.md are never the agent's
 
@@ -298,9 +289,12 @@ class MemoryStore:
             def _flock(unlock: bool):
                 if fcntl:
                     fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX)
-                else:
+                elif msvcrt is not None:
                     fd.seek(0)
-                    msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK if unlock else msvcrt.LK_LOCK, 1)
+                    locking = getattr(msvcrt, "locking", None)
+                    if callable(locking):
+                        mode = getattr(msvcrt, "LK_UNLCK" if unlock else "LK_LOCK", 0)
+                        locking(fd.fileno(), mode, 1)
             _flock(False)
             try:
                 yield
@@ -369,7 +363,7 @@ class MemoryStore:
         convention) — e.g. the full text a replace overwrote (#117952). ANY dict the closure
         returns is passed through verbatim and nothing is persisted: error dicts, or the
         success payload of a read-only closure (``resolve_entry``, ``resolve_batch_entries``)."""
-        from tools.hosted_tool_policy import host_feature_enabled
+        from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return {"success": False, "error": "Memory is not available to a hosted agent."}
         path = self._path_for(target)
@@ -605,7 +599,7 @@ class MemoryStore:
             matched = []  # per op, the entry a replace/patch/remove selected (None for add)
             produced = {}  # 1-based op index -> the entry a patch produced
             for i, op in enumerate(ops):
-                act = op.get("action")
+                act = str(op.get("action") or "")
                 content, old_text = op.get("content") or op.get("new_text") or "", op.get("old_text") or ""
                 if act != "patch":  # whole-entry actions; a patch span keeps its whitespace
                     content, old_text = content.strip(), old_text.strip()
@@ -742,13 +736,14 @@ class MemoryStore:
         each other, since a later delete's snapshot no longer holds what an earlier one removed."""
         path = self._path_for(target)
         stem = path.suffix + f".bak.{int(time.time())}"
-        for n in itertools.count():
+        n = 0
+        while True:
             bak_path = path.with_suffix(stem + (f".{n}" if n else ""))
             try:
                 with open(bak_path, "x", encoding="utf-8") as fh:
                     fh.write(raw)
                 return str(bak_path)
             except FileExistsError:
-                continue
+                n += 1
             except OSError:
                 return str(bak_path) + _BACKUP_FAILED

@@ -1,10 +1,10 @@
-"""API 流式调用与异常中断切片（Step 4: API Call & Interrupt Watchdog）。
-
-核心职责与不变式：
-1. 速率限制保护（``nous_rate_limit_guard``）：跨会话共享速率超限等待与重试
-2. 流式 API 执行（``perform_api_call``）：启动后台线程流式拉取，主线程维持心跳看门狗
-3. 中断安全处理（``handle_api_interrupt``）：捕获 ``InterruptedError``，在 Socket 层安全强杀（``shutdown(SHUT_RDWR)``），
-   并写入中和占位符（``hidden_interrupt_placeholder_row``）以保障 ``user -> assistant -> user`` 角色严格交替。"""
+"""The provider call for the conversation turn's retry loop: ``nous_rate_limit_guard`` (skip
+the attempt while another session's Nous Portal rate limit is active), ``perform_api_call``
+(streaming decision, MoA prepared-request handshake, LLM execution middleware wrapper, the
+redirect ``_model_request_active`` bracket and the response-vs-redirect crossing check) and
+``handle_api_interrupt`` (``InterruptedError`` mid-call). Nothing here imports
+``agent.conversation_loop`` at module level (cycle).
+"""
 
 from __future__ import annotations
 
@@ -34,11 +34,8 @@ def stop_thinking_spinner(agent: Any, thinking_spinner: Any) -> None:
 
 @dataclass
 class ApiCallVerdict:
-    """API 调用裁决对象。
-
-    ``action`` 取值：
-    - ``"fallthrough"``: 调用成功，已获取模型原始响应并准备进行后续校验
-    - ``"break"``: 调用中途被用户打断或被动态重定向重置（终止本次调用）"""
+    """``action``: ``"fallthrough"`` (``response`` is ready for verification) or ``"break"``
+    (a redirect crossed the response — rebuild armed on ``_retry`` or ``interrupted``)."""
 
     action: str
     response: Any
@@ -207,11 +204,12 @@ def handle_api_interrupt(
         # The interrupted row is replayed next turn; looped bytes there re-seed the loop
         # (#112764). Same hidden shape as the redirect placeholder: nothing visible in the
         # transcript, a neutral api_content so the pre-call sanitizer does not re-heal it.
-        append_message(messages, hidden_interrupt_placeholder_row())
+        append_message(messages, {**hidden_interrupt_placeholder_row(), "finish_reason": "interrupted"})
         final_response = REPETITION_LOOP_INTERRUPTED
     elif _partial:
         append_message(messages, {
-            "role": "assistant", "content": _partial, "display_metadata": {"interrupted": True},
+            "role": "assistant", "content": _partial, "finish_reason": "interrupted",
+            "display_metadata": {"interrupted": True},
         })
         final_response = _partial
     else:
@@ -256,16 +254,16 @@ def nous_rate_limit_guard(
             pass
         try:
             from agent.nous_rate_guard import (
-                nous_rate_limit_remaining, format_remaining as _fmt_nous_remaining
+                active_nous_cooldown, format_remaining as _fmt_nous_remaining
             )
             from hermes_cli import anon_auth
             _anonymous = anon_auth.is_anonymous_agent(agent)
-            _nous_remaining = nous_rate_limit_remaining(anonymous=_anonymous)
-            if _nous_remaining is not None and _nous_remaining > 0:
+            cooldown = active_nous_cooldown(anonymous=_anonymous)
+            if cooldown is not None:
+                _nous_remaining = cooldown.reset_at - time.time()
                 reset = _fmt_nous_remaining(_nous_remaining)
                 if _anonymous:
-                    _nous_msg = anon_auth.FREE_TIER_RATE_LIMIT_CHAT.format(
-                        reset=anon_auth.friendly_wait(_nous_remaining))
+                    _nous_msg = anon_auth.free_tier_rate_limit_chat()
                 else:
                     _nous_msg = f"Your Nous account has hit its rate limit; it resets in {reset}."
                 agent._buffer_vprint(f"⏳ {_nous_msg} Trying fallback...")
@@ -291,8 +289,7 @@ def nous_rate_limit_guard(
                     "failed": True,
                     "error": _nous_msg,
                     # The free tier's card body and its sign-in door (agent/error_surface.py).
-                    **({"free_tier": {"kind": "rate_limited", "message": anon_auth.FREE_TIER_RATE_LIMIT_CARD.format(
-                        reset=anon_auth.friendly_wait(_nous_remaining))}} if _anonymous else {}),
+                    **({"free_tier": {"kind": "rate_limited", "message": anon_auth.FREE_TIER_RATE_LIMIT_CARD}} if _anonymous else cooldown.free_plan_fields(agent)),
                 }, FailoverReason.rate_limit.value, True))
         except Exception:
             pass  # Never let rate guard break the agent loop
